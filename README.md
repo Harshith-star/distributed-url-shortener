@@ -1,7 +1,6 @@
 # 🔗 Distributed URL Shortener
 
 > Production-grade URL shortener built with FastAPI, PostgreSQL, Redis, and NanoID.
-> Designed to be interview-ready for Google/Stripe/Bitly-level SWE/SDE roles.
 
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.138-green)](https://fastapi.tiangolo.com)
 [![Python](https://img.shields.io/badge/Python-3.12-blue)](https://python.org)

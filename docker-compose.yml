@@ -8,11 +8,16 @@ services:
       dockerfile: Dockerfile
       target: runtime
     container_name: urlshortener_api
-    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload --reload-dir app
     volumes:
       - .:/app  # Mount source for hot-reload in development
     ports:
       - "8001:8000"
+    # Optional settings (rate limits, TRUSTED_PROXIES, ...). Values under
+    # "environment" win, so container hostnames are never overridden.
+    env_file:
+      - path: .env
+        required: false
     environment:
       - DATABASE_HOSTNAME=postgres
       - DATABASE_PORT=5432
@@ -24,9 +29,9 @@ services:
       - ALGORITHM=HS256
       - ACCESS_TOKEN_EXPIRE_MINUTES=${ACCESS_TOKEN_EXPIRE_MINUTES:-30}
       - REFRESH_TOKEN_EXPIRE_DAYS=${REFRESH_TOKEN_EXPIRE_DAYS:-7}
-      - BASE_URL=${BASE_URL:-http://localhost:8000}
+      - BASE_URL=${BASE_URL:-http://localhost:8001}
       - ENVIRONMENT=${ENVIRONMENT:-development}
-      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://localhost:8000}
+      - CORS_ORIGINS=${CORS_ORIGINS:-http://localhost:3000,http://localhost:3001,http://localhost:8000}
       - RATE_LIMIT_REQUESTS=${RATE_LIMIT_REQUESTS:-100}
       - RATE_LIMIT_WINDOW_SECONDS=${RATE_LIMIT_WINDOW_SECONDS:-60}
       - NANOID_LENGTH=${NANOID_LENGTH:-8}
@@ -35,6 +40,21 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+    networks:
+      - urlshortener_net
+    restart: unless-stopped
+
+  # ── React Frontend ──────────────────────────────────────────────────────────
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:8001}
+    container_name: urlshortener_frontend
+    ports:
+      - "${FRONTEND_PORT:-3001}:80"
+    depends_on:
+      - api
     networks:
       - urlshortener_net
     restart: unless-stopped

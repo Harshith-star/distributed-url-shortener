@@ -237,11 +237,14 @@ class URLService:
 
             slug = data.custom_alias
 
-            if await self._url_repo.slug_exists(slug):
+            existing = await self._get_reusable_alias(
+                slug,
+                url_hash,
+                owner_id,
+            )
 
-                raise AliasAlreadyExistsException(
-                    f"Alias '{slug}' is already taken"
-                )
+            if existing:
+                return self._to_response(existing)
 
             try:
 
@@ -258,11 +261,14 @@ class URLService:
 
                 # The alias might have been claimed by
                 # another request after our initial check.
-                if await self._url_repo.slug_exists(slug):
+                existing = await self._get_reusable_alias(
+                    slug,
+                    url_hash,
+                    owner_id,
+                )
 
-                    raise AliasAlreadyExistsException(
-                        f"Alias '{slug}' is already taken"
-                    )
+                if existing:
+                    return self._to_response(existing)
 
                 # An unrelated database constraint failed.
                 raise
@@ -550,8 +556,8 @@ class URLService:
 
         1. Verify ownership.
         2. Extract only provided fields.
-        3. Extend expiration by 30 minutes if expiry
-           was not explicitly provided.
+        3. Keep the current expiry unless one was provided;
+           an explicit null removes it.
         4. Recalculate URL hash when long URL changes.
         5. Update PostgreSQL.
         6. Invalidate Redis cache.
@@ -565,15 +571,6 @@ class URLService:
         update_fields = data.model_dump(
             exclude_unset=True
         )
-
-        # Extend expiry when the client doesn't explicitly
-        # provide an expiration value.
-        if "expires_at" not in update_fields:
-
-            update_fields["expires_at"] = (
-                datetime.now(UTC)
-                + timedelta(minutes=30)
-            )
 
         # Recalculate hash when destination URL changes.
         if "long_url" in update_fields:
@@ -628,6 +625,42 @@ class URLService:
         # Remove cached destination.
         await self._cache.delete(
             url_cache_key(slug)
+        )
+
+    # ─────────────────────────────────────────────────────────
+    # CUSTOM ALIAS LOOKUP
+    # ─────────────────────────────────────────────────────────
+
+    async def _get_reusable_alias(
+        self,
+        slug: str,
+        url_hash: str,
+        owner_id: uuid.UUID,
+    ):
+        """
+        Return the owner's working link if it already maps this
+        alias to the same destination, or None if the alias is free.
+
+        Anything else is a conflict, including the owner's own
+        deleted or expired link: returning it would hand back
+        a short URL that does not redirect.
+        """
+
+        url = await self._url_repo.get_by_slug(slug)
+
+        if url is None:
+            return None
+
+        if (
+            url.owner_id == owner_id
+            and url.url_hash == url_hash
+            and url.is_active
+            and not _is_expired(url.expires_at)
+        ):
+            return url
+
+        raise AliasAlreadyExistsException(
+            f"Alias '{slug}' is already taken"
         )
 
     # ─────────────────────────────────────────────────────────

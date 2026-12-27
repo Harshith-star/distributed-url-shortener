@@ -33,7 +33,8 @@ A production-ready URL shortener that handles:
 - **Redirecting**: Sub-millisecond redirects via Redis caching
 - **Analytics**: Click tracking by country, browser, OS, device
 - **Auth**: JWT (access + refresh tokens) with Redis blocklist revocation
-- **Rate Limiting**: Per-IP sliding window via Redis
+- **Rate Limiting**: Atomic sliding window per IP, user and endpoint via Redis
+- **Frontend**: React dashboard to create, manage and analyze links
 - **Horizontal Scaling**: Stateless API, connection-pooled DB, shared Redis
 
 ---
@@ -173,7 +174,7 @@ url-shortener/
 │   │   └── auth.py                # get_current_user, require_role()
 │   ├── middleware/
 │   │   ├── request_id.py          # Attach UUID to every request
-│   │   └── rate_limit.py          # Redis-based per-IP rate limiting
+│   │   └── rate_limit.py          # Applies IP and user limits to every request
 │   ├── exceptions/
 │   │   ├── auth_exceptions.py
 │   │   ├── url_exceptions.py
@@ -195,6 +196,12 @@ url-shortener/
 │       ├── test_auth.py
 │       ├── test_urls.py
 │       └── test_health.py
+├── performance/                   # Locust scenarios, burst accuracy check, results
+├── frontend/                      # React + TypeScript (Vite), served by nginx
+│   └── src/
+│       ├── api.ts                 # API client, session and token refresh
+│       ├── pages/                 # Sign in/register, dashboard, analytics
+│       └── components/
 ├── alembic.ini
 ├── docker-compose.yml
 ├── Dockerfile
@@ -226,9 +233,23 @@ docker compose up --build
 # 4. Run migrations (in a new terminal)
 docker compose exec api alembic upgrade head
 
-# 5. Visit API docs
-open http://localhost:8000/docs
+# 5. Open the app, or the API docs
+open http://localhost:3001
+open http://localhost:8001/docs
 ```
+
+If port 3001 is taken, set `FRONTEND_PORT` and add that origin to `CORS_ORIGINS`.
+
+### Frontend Development
+
+```bash
+cd frontend
+npm install
+npm run dev        # http://localhost:3001 (stop the frontend container first)
+npm test
+```
+
+Set `VITE_API_URL` if the API is not on `http://localhost:8001`.
 
 ### Option B: Manual Setup
 
@@ -278,6 +299,25 @@ pytest -k "test_login" -v
 pytest --no-cov-on-fail --cov=app --cov-report=term
 ```
 
+Rate limit tests use in-process fakeredis. To run them on a real server, point
+`TEST_REDIS_URL` at a **disposable** database; it is flushed before each test:
+
+```bash
+TEST_REDIS_URL=redis://localhost:6379/15 pytest -k rate_limit
+```
+
+### Load Testing
+
+`performance/locustfile.py` documents its scenarios and options at the top.
+
+```bash
+# Separate accounts behind one IP: each gets its own quota
+locust -f performance/locustfile.py SharedIPUser --headless -u 8 -r 8 -t 45s -H http://localhost:8001
+
+# How many requests get through around a window boundary
+python performance/burst_accuracy.py http://localhost:8001
+```
+
 ---
 
 ## Environment Variables
@@ -296,9 +336,14 @@ pytest --no-cov-on-fail --cov=app --cov-report=term
 | `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | Refresh token TTL |
 | `BASE_URL` | `http://localhost:8000` | Used to build short URLs |
 | `ENVIRONMENT` | `development` | `development` or `production` |
-| `CORS_ORIGINS` | `http://localhost:3000` | Comma-separated allowed origins |
-| `RATE_LIMIT_REQUESTS` | `100` | Max requests per window |
-| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Rate limit window size |
+| `CORS_ORIGINS` | `http://localhost:3000,http://localhost:3001` | Comma-separated allowed origins |
+| `RATE_LIMIT_REQUESTS` | `100` | Anonymous requests per IP and window |
+| `RATE_LIMIT_WINDOW_SECONDS` | `60` | Window for `RATE_LIMIT_REQUESTS` |
+| `RATE_LIMIT_*` | see [Rate Limiting](#rate-limiting) | Per-endpoint limits, `<requests>/<seconds>` |
+| `RATE_LIMIT_FAIL_CLOSED` | `login,register,refresh` | Policies that return 503 when Redis is down |
+| `TRUSTED_PROXIES` | *(empty)* | IPs/CIDRs whose `X-Forwarded-For` is believed |
+| `FRONTEND_PORT` | `3001` | Host port of the frontend (Compose) |
+| `VITE_API_URL` | `http://localhost:8001` | API address used by the browser (build time) |
 | `NANOID_LENGTH` | `8` | Length of auto-generated slugs |
 
 ---
@@ -451,19 +496,42 @@ With 4 workers: up to 120 connections → configure PostgreSQL's max_connections
 
 ### Rate Limiting
 
-```
-Redis key: ratelimit:ip:{client_ip}
-Algorithm: Fixed window with atomic INCR
+Sliding window log: each bucket is a Redis sorted set of request timestamps. One
+Lua script removes expired entries, checks every bucket that applies, and records
+the request only if all of them have room. There is no burst at a window boundary
+and no race between concurrent requests, and a rejected request uses no quota.
 
-Request #1 → INCR (count=1) → EXPIRE(60) → Allow
-Request #50 → INCR (count=50) → Allow
-Request #101 → INCR (count=101) → 429 Too Many Requests
+| Endpoint | Buckets (all must pass) | Setting | Default |
+|----------|-------------------------|---------|---------|
+| Any, anonymous | IP | `RATE_LIMIT_REQUESTS` | 100/60 |
+| Any, signed in | IP | `RATE_LIMIT_AUTHENTICATED_IP` | 300/60 |
+| | + user | `RATE_LIMIT_USER` | 100/60 |
+| Create URL | + user | `RATE_LIMIT_URL_CREATE_USER` | 30/60 |
+| Delete URL | + user | `RATE_LIMIT_URL_DELETE_USER` | 30/60 |
+| Analytics | + user | `RATE_LIMIT_ANALYTICS_USER` | 60/60 |
+| Login | IP, all attempts | `RATE_LIMIT_LOGIN_IP` | 30/60 |
+| | + account and IP, failures | `RATE_LIMIT_LOGIN_ACCOUNT_IP` | 5/300 |
+| | + account, failures | `RATE_LIMIT_LOGIN_ACCOUNT` | 30/900 |
+| Register | IP | `RATE_LIMIT_REGISTER_IP` | 10/600 |
+| Refresh | IP | `RATE_LIMIT_REFRESH_IP` | 60/60 |
+| Redirect | IP | `RATE_LIMIT_REDIRECT_IP` | 300/60 |
 
-Headers in response:
-  X-RateLimit-Limit: 100
-  X-RateLimit-Remaining: 50
-  Retry-After: 60
 ```
+Keys:  ratelimit:{policy}:ip:{ip}            ratelimit:{policy}:user:{user_id}
+       ratelimit:login:account_ip:{hash}:{ip}   ratelimit:login:account:{hash}
+
+Every response:  X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset
+                 (seconds; describes the tightest bucket)
+429 adds:        Retry-After
+```
+
+- Login, register, refresh and redirects have their own IP buckets, so using up
+  the API quota of an IP never blocks signing in.
+- The user ID comes from the verified access token. Invalid tokens count as anonymous.
+- **Behind a load balancer, set `TRUSTED_PROXIES`.** Otherwise all clients share the
+  proxy's IP. `X-Forwarded-For` from any other peer is ignored.
+- If Redis is down, policies in `RATE_LIMIT_FAIL_CLOSED` return 503 and the rest
+  are allowed. Both are logged as errors.
 
 ---
 
@@ -582,7 +650,7 @@ Alternative: Short access token TTL (5 min) + opaque refresh tokens stored in DB
 
 ### "How would you prevent abuse?"
 
-1. **Rate limiting**: Redis per-IP counter (implemented)
+1. **Rate limiting**: Redis sliding window per IP and user (implemented)
 2. **Authentication**: All URL creation requires JWT (implemented)
 3. **Malware scanning**: Integrate Google Safe Browsing API before creating
 4. **Custom alias validation**: Regex allowlist (A-Za-z0-9_-)

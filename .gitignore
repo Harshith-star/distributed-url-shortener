@@ -19,6 +19,9 @@ venv/
 env/
 .venv/
 
+# Frontend
+node_modules/
+
 # Testing
 .pytest_cache/
 .coverage

@@ -31,6 +31,7 @@ from app.exceptions.auth_exceptions import (
 )
 from app.exceptions.url_exceptions import (
     AliasAlreadyExistsException,
+    RateLimiterUnavailableException,
     RateLimitExceededException,
     URLExpiredException,
     URLNotFoundException,
@@ -108,7 +109,17 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             content={"success": False, "error": exc.message},
-            headers={"Retry-After": "60"},
+            headers=exc.headers,
+        )
+
+    @app.exception_handler(RateLimiterUnavailableException)
+    async def rate_limiter_unavailable_handler(
+        request: Request, exc: RateLimiterUnavailableException
+    ):
+        return JSONResponse(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            content={"success": False, "error": exc.message},
+            headers={"Retry-After": "5"},
         )
 
     @app.exception_handler(IntegrityError)

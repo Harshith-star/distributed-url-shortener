@@ -1,95 +1,98 @@
 """
-Rate limiting middleware using Redis sliding window algorithm.
+Rate limiting middleware (Redis sliding window log).
 
-SLIDING WINDOW vs FIXED WINDOW:
-────────────────────────────────
-Fixed Window: Count resets at the start of each minute.
-  Problem: A burst at :59 and :01 means 2x the limit in 2 seconds.
+Every request passes the IP buckets of its policy; requests carrying a valid
+access token must also pass the buckets of that user. See
+app/core/rate_limit_policies.py for the policies and app/core/rate_limiter.py
+for the algorithm.
 
-Sliding Window: Uses a rolling time window.
-  We implement this with Redis INCR + EXPIRE:
-  - Key: ratelimit:{ip}
-  - Value: request count within the window
-  - TTL: window size in seconds
-  This is actually a "fixed window with sliding reset" — simpler than
-  true sliding window (which requires a sorted set per IP) but sufficient
-  for most production use cases.
-
-True Sliding Window with Sorted Set:
-  ZADD ratelimit:{ip} {timestamp} {uuid}
-  ZREMRANGEBYSCORE ratelimit:{ip} 0 {timestamp - window}
-  count = ZCARD ratelimit:{ip}
-  (More accurate but higher Redis memory usage)
-
-RATE LIMITING SCOPE:
-- Per-IP: protects against anonymous abuse
-- Per-User: protects against authenticated API abuse
-- Per-Endpoint: tighter limits on expensive operations (analytics queries)
-
-INTERVIEW QUESTION: "How would you rate limit at scale?"
-Answer: Redis Cluster → each IP maps to a slot via consistent hashing.
-No cross-node coordination needed — each node is authoritative for its slots.
-At Google scale: Doorman (centralized) or adaptive rate limiting with signals.
+WHY HERE AND NOT IN A ROUTE DEPENDENCY?
+Checking IP and user buckets together keeps the decision atomic, and an
+over-limit request is rejected before it costs a PostgreSQL query. The user ID
+is the `sub` claim of a token whose signature and expiry were verified by the
+same decode_token() the auth flow uses. It is never read from client input.
 """
 
-from fastapi import Request
+from uuid import UUID
+
+from fastapi import Request, status
+from jose import JWTError
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse
 
-from app.core.config import settings
-from app.core.redis import get_redis_pool, rate_limit_key
-from app.exceptions.url_exceptions import RateLimitExceededException
+from app.core.logging import get_logger
+from app.core.rate_limit_policies import build_rules, is_fail_closed, resolve_policy
+from app.core.rate_limiter import get_rate_limiter
+from app.core.security import decode_token
+from app.utils.request_parser import get_client_ip, rate_limit_ip
+
+logger = get_logger(__name__)
+
+RATE_LIMIT_MESSAGE = "Rate limit exceeded. Please slow down."
+UNAVAILABLE_MESSAGE = "Service temporarily unavailable. Please try again shortly."
+
+
+def _get_verified_user_id(request: Request) -> str | None:
+    """User ID from a valid access token; None means treat as anonymous."""
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not token:
+        return None
+    try:
+        payload = decode_token(token.strip())
+        if payload.get("type") != "access":
+            return None
+        return str(UUID(payload["sub"]))
+    except (JWTError, KeyError, ValueError, TypeError, AttributeError):
+        return None
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
-    """
-    Per-IP rate limiting using Redis.
-    Applies to all routes except health checks.
-    """
+    """Applies to all routes except health checks and API docs."""
 
-    EXCLUDED_PATHS = {"/health", "/docs", "/redoc", "/openapi.json"}
+    EXCLUDED_PATHS = {"/health", "/health/ready", "/docs", "/redoc", "/openapi.json"}
 
     async def dispatch(self, request: Request, call_next):
         if request.url.path in self.EXCLUDED_PATHS:
             return await call_next(request)
 
-        # Prefer X-Forwarded-For (load balancer sets this); fall back to direct IP
-        client_ip = (
-            request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-            or (request.client.host if request.client else "unknown")
+        policy = resolve_policy(request.method, request.url.path)
+        rules = build_rules(
+            policy,
+            ip=rate_limit_ip(get_client_ip(request)),
+            user_id=_get_verified_user_id(request),
         )
 
+        # Only the limiter call is guarded: an exception raised by the route
+        # must never be mistaken for a Redis failure and run the request again.
         try:
-            redis = await get_redis_pool()
-            key = rate_limit_key(f"ip:{client_ip}")
-            count = await redis.incr(key)
-
-            if count == 1:
-                # First request in this window — set expiry
-                await redis.expire(key, settings.RATE_LIMIT_WINDOW_SECONDS)
-
-            remaining = max(0, settings.RATE_LIMIT_REQUESTS - count)
-
-            if count > settings.RATE_LIMIT_REQUESTS:
+            limiter = await get_rate_limiter()
+            result = await limiter.hit(rules)
+        except Exception as exc:
+            fail_closed = is_fail_closed(policy)
+            # Type only: Redis error messages can contain connection details.
+            logger.error(
+                "Rate limiter unavailable",
+                policy=policy,
+                action="reject" if fail_closed else "allow",
+                error_type=type(exc).__name__,
+            )
+            if fail_closed:
                 return JSONResponse(
-                    status_code=429,
-                    content={
-                        "success": False,
-                        "error": "Rate limit exceeded. Please slow down.",
-                    },
-                    headers={
-                        "Retry-After": str(settings.RATE_LIMIT_WINDOW_SECONDS),
-                        "X-RateLimit-Limit": str(settings.RATE_LIMIT_REQUESTS),
-                        "X-RateLimit-Remaining": "0",
-                    },
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    content={"success": False, "error": UNAVAILABLE_MESSAGE},
+                    headers={"Retry-After": "5"},
                 )
-
-            response = await call_next(request)
-            response.headers["X-RateLimit-Limit"] = str(settings.RATE_LIMIT_REQUESTS)
-            response.headers["X-RateLimit-Remaining"] = str(remaining)
-            return response
-
-        except Exception:
-            # Redis failure → fail open (don't rate limit if Redis is down)
-            # In production: alert on this and consider circuit breaker pattern
             return await call_next(request)
+
+        if not result.allowed:
+            return JSONResponse(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                content={"success": False, "error": RATE_LIMIT_MESSAGE},
+                headers=result.headers,
+            )
+
+        response = await call_next(request)
+        for name, value in result.headers.items():
+            # Keep headers of a stricter limit applied further in (login).
+            response.headers.setdefault(name, value)
+        return response

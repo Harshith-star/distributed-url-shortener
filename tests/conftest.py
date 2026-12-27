@@ -10,14 +10,19 @@ TESTING ARCHITECTURE:
 """
 
 import asyncio
+import os
 import uuid
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import pytest_asyncio
+import redis.asyncio as aioredis
+from fakeredis import FakeAsyncRedis
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -25,6 +30,18 @@ from app.core.database import Base, get_db
 from app.core.redis import get_redis
 from app.main import create_app
 from app.models import User, URL, URLAnalytics  # noqa: F401
+
+
+# SQLite drops timezones, PostgreSQL does not. Restore UTC on loaded rows so the
+# service layer sees the same aware datetimes as in production.
+def _restore_utc(target, context, *_) -> None:
+    for name, value in list(target.__dict__.items()):
+        if isinstance(value, datetime) and value.tzinfo is None:
+            target.__dict__[name] = value.replace(tzinfo=UTC)
+
+
+event.listen(Base, "load", _restore_utc, propagate=True)
+event.listen(Base, "refresh", _restore_utc, propagate=True)
 
 
 # ── Per-test SQLite engine ─────────────────────────────────────────────────────
@@ -83,7 +100,32 @@ def mock_redis() -> MagicMock:
 
 
 @pytest_asyncio.fixture
-async def client(db_session: AsyncSession, mock_redis: MagicMock) -> AsyncGenerator[AsyncClient, None]:
+async def limiter_redis(monkeypatch) -> AsyncGenerator[aioredis.Redis, None]:
+    """
+    Redis used by the rate limiter; it needs real Lua and sorted sets.
+
+    In-process fakeredis by default. Set TEST_REDIS_URL to run against a real
+    server. That database is FLUSHED, so never point it at one you care about.
+    """
+    url = os.getenv("TEST_REDIS_URL")
+    if url:
+        redis = aioredis.from_url(url, decode_responses=True)
+        await redis.flushdb()
+    else:
+        redis = FakeAsyncRedis(decode_responses=True)
+
+    async def _get_pool():
+        return redis
+
+    monkeypatch.setattr("app.core.rate_limiter.get_redis_pool", _get_pool)
+    yield redis
+    await redis.aclose()
+
+
+@pytest_asyncio.fixture
+async def client(
+    db_session: AsyncSession, mock_redis: MagicMock, limiter_redis: aioredis.Redis
+) -> AsyncGenerator[AsyncClient, None]:
     """
     Async HTTP test client with injected test DB and mock Redis.
     Uses a unique test user email per test via unique suffix.

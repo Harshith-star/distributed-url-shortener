@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.redis import RedisCache, get_redis
 from app.dependencies.auth import CurrentUser, get_auth_service
+from app.dependencies.rate_limit import limit_login_attempts
 from app.exceptions.auth_exceptions import AuthException
 from app.schemas.auth import LoginRequest, LogoutRequest, RefreshRequest, TokenResponse
 from app.schemas.common import APIResponse
@@ -51,6 +52,7 @@ async def register(
         "Authenticate with email and password. "
         "Returns short-lived access token and long-lived refresh token."
     ),
+    dependencies=[Depends(limit_login_attempts)],
 )
 async def login(
     data: LoginRequest,

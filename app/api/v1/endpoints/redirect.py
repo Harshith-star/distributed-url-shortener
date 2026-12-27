@@ -73,5 +73,4 @@ async def redirect_to_url(
 
     request_meta = extract_request_meta(request)
     long_url = await url_service.redirect(slug, background_tasks, request_meta)
-    print("LONG URL =", repr(long_url), type(long_url))
     return RedirectResponse(url=long_url, status_code=302)
